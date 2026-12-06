@@ -1,9 +1,17 @@
-import express, { Application } from 'express';
+import express, { Application, Request, Response } from 'express';
 import { Server } from 'http';
 import PubSub from 'pubsub-js';
 import { FreeFormObject } from './utils/misc';
 import { PubSubEvent, PubSubEvents } from './utils/pubSub';
 import { CallWebhookPayload, GroupWebhookPayload, Message } from './createBot.types';
+import {
+  beginActiveOutboundCapture,
+  createOutboundSendCollector,
+  flushOutboundHandlers,
+  isMetaWebhookRequest,
+  outboundSendALS,
+  waitForOutboundQuiescence,
+} from './outboundContext';
 
 const GROUP_WEBHOOK_FIELDS = new Set([
   PubSubEvents.group_lifecycle_update,
@@ -56,7 +64,7 @@ export const startExpressServer = (
 
     [
       `bot-${fromPhoneNumberId}-${webhookField}`,
-    ].forEach((e) => PubSub.publish(e, payload));
+    ].forEach((e) => PubSub.publishSync(e, payload));
   }
 
   function doMessage(req: any) {
@@ -145,10 +153,14 @@ export const startExpressServer = (
         ...(groupId ? { group_id: groupId } : {}),
       };
 
+      // publishSync: subscribers must run inside the inbound ALS scope so
+      // non-Meta clients can await handler promises and collect sent_messages
+      // before the HTTP response is written. Async publish() defers to
+      // setImmediate and the webhook returns empty sent_messages first.
       [
         `bot-${fromPhoneNumberId}-message`,
         `bot-${fromPhoneNumberId}-${event}`,
-      ].forEach((e) => PubSub.publish(e, payload));
+      ].forEach((e) => PubSub.publishSync(e, payload));
     }
   }
 
@@ -180,64 +192,167 @@ export const startExpressServer = (
     });
   }
 
-  app.post(webhookPath, async (req, res) => {
-    // Meta Messages
+  /**
+   * Process one inbound webhook body (after optional unwrap). Returns:
+   * - 'handled' when messages/fields were dispatched
+   * - 'statuses' for delivery receipts
+   * - 'empty' when nothing actionable
+   * - 'invalid' when the payload is not Meta-shaped
+   */
+  function processWebhookBody(req: Request): 'handled' | 'statuses' | 'empty' | 'invalid' {
     if (req.body?.entry?.[0]?.changes?.[0]?.value?.messages?.[0]) {
       doMessage(req);
-      res.sendStatus(200);
-      return;
+      return 'handled';
     }
 
     const field = req.body?.entry?.[0]?.changes?.[0]?.field;
 
-    // Group metadata webhooks
     if (field && GROUP_WEBHOOK_FIELDS.has(field)) {
       doFieldWebhook(req);
-      res.sendStatus(200);
-      return;
+      return 'handled';
     }
 
-    // Calling webhooks
     if (field === PubSubEvents.calls) {
       doFieldWebhook(req);
-      res.sendStatus(200);
-      return;
-    }
-
-    // Cloud Server Messages
-    if (req.body?.whatsapp_webhook_payload) {
-      if (req.body.whatsapp_webhook_payload?.entry?.[0]?.changes?.[0]?.value?.messages?.[0]) {
-        req.body = req.body.whatsapp_webhook_payload;
-        doMessage(req);
-        res.sendStatus(200);
-        return;
-      }
-
-      const wrappedField = req.body.whatsapp_webhook_payload?.entry?.[0]?.changes?.[0]?.field;
-      if (
-        wrappedField
-        && (GROUP_WEBHOOK_FIELDS.has(wrappedField) || wrappedField === PubSubEvents.calls)
-      ) {
-        req.body = req.body.whatsapp_webhook_payload;
-        doFieldWebhook(req);
-        res.sendStatus(200);
-        return;
-      }
-
-      res.sendStatus(200);
-      return;
+      return 'handled';
     }
 
     if (!req.body.object || !req.body.entry?.[0]?.changes?.[0]?.value) {
-      res.sendStatus(400);
-      return;
+      return 'invalid';
     }
     if (req.body?.entry?.[0]?.changes?.[0]?.value?.statuses) {
-      res.sendStatus(202);
+      return 'statuses';
+    }
+
+    return 'empty';
+  }
+
+  function inboundContactWaIds(body: unknown): string[] {
+    const root = body as {
+      entry?: Array<{
+        changes?: Array<{
+          value?: {
+            messages?: Array<{ from?: string }>;
+            contacts?: Array<{ wa_id?: string }>;
+          };
+        }>;
+      }>;
+    };
+    const value = root?.entry?.[0]?.changes?.[0]?.value;
+    const ids: string[] = [];
+    const from = value?.messages?.[0]?.from;
+    if (from) {
+      ids.push(from);
+    }
+    const waId = value?.contacts?.[0]?.wa_id;
+    if (waId) {
+      ids.push(waId);
+    }
+    return ids;
+  }
+
+  async function respondAfterClientHandlers(
+    req: Request,
+    res: Response,
+    collector: ReturnType<typeof createOutboundSendCollector>,
+    statusCode: number = 200,
+  ): Promise<void> {
+    // Drain in-handler / fire-and-forget sends, then wait until outbound is
+    // quiet (or the caller disconnects — Whatomate HTTP client timeout).
+    // Does not add WhatsApp delivery latency — only delays the JSON response.
+    await flushOutboundHandlers(collector);
+    await waitForOutboundQuiescence(collector, { req });
+    if (!res.headersSent && !res.writableEnded) {
+      res.status(statusCode).json({
+        success: true,
+        sent_messages: collector.sentBodies,
+      });
+    }
+  }
+
+  async function runClientWebhook(
+    req: Request,
+    res: Response,
+    process: () => 'handled' | 'statuses' | 'empty' | 'invalid',
+  ): Promise<void> {
+    const collector = createOutboundSendCollector();
+    const endCapture = beginActiveOutboundCapture(
+      inboundContactWaIds(req.body),
+      collector,
+    );
+    try {
+      await outboundSendALS.run(collector, async () => {
+        const outcome = process();
+        if (outcome === 'invalid') {
+          res.sendStatus(400);
+          return;
+        }
+        if (outcome === 'statuses') {
+          await flushOutboundHandlers(collector);
+          res.status(202).json({
+            success: true,
+            sent_messages: collector.sentBodies,
+          });
+          return;
+        }
+        await respondAfterClientHandlers(req, res, collector);
+      });
+    } finally {
+      endCapture();
+    }
+  }
+
+  app.post(webhookPath, async (req, res) => {
+    const fromMeta = isMetaWebhookRequest(req);
+
+    // Cloud Server / Node relay: unwrap then process the inner Meta payload.
+    if (req.body?.whatsapp_webhook_payload) {
+      const inner = req.body.whatsapp_webhook_payload;
+      const hasMessage = !!inner?.entry?.[0]?.changes?.[0]?.value?.messages?.[0];
+      const wrappedField = inner?.entry?.[0]?.changes?.[0]?.field;
+      const hasField = !!(
+        wrappedField
+        && (GROUP_WEBHOOK_FIELDS.has(wrappedField) || wrappedField === PubSubEvents.calls)
+      );
+
+      if (!hasMessage && !hasField) {
+        if (fromMeta) {
+          res.sendStatus(200);
+          return;
+        }
+        res.status(200).json({ success: true, sent_messages: [] });
+        return;
+      }
+
+      req.body = inner;
+
+      if (fromMeta) {
+        processWebhookBody(req);
+        res.sendStatus(200);
+        return;
+      }
+
+      await runClientWebhook(req, res, () => processWebhookBody(req));
       return;
     }
 
-    res.sendStatus(200);
+    if (fromMeta) {
+      // Meta wants a fast empty 200 ACK; do not await bot handlers or attach bodies.
+      const outcome = processWebhookBody(req);
+      if (outcome === 'invalid') {
+        res.sendStatus(400);
+        return;
+      }
+      if (outcome === 'statuses') {
+        res.sendStatus(202);
+        return;
+      }
+      res.sendStatus(200);
+      return;
+    }
+
+    // Non-Meta client (Node app, etc.): await handlers and return sent Graph bodies.
+    await runClientWebhook(req, res, () => processWebhookBody(req));
   });
 
   if (options?.app) {

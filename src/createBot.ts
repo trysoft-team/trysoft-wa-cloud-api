@@ -19,6 +19,7 @@ import { createCallingApi } from './calling';
 import { createGroupsApi } from './groups';
 import { getMediaDownload, sendRequestHelper } from './sendRequestHelper';
 import { ExpressServer, startExpressServer } from './startExpressServer';
+import { trackOutboundHandler } from './outboundContext';
 
 type RecipientType = 'individual' | 'group';
 
@@ -56,8 +57,11 @@ export const createBot: ICreateBot = (fromPhoneNumberId, accessToken, opts) => {
     on: (event, cb) =>
       // eslint-disable-next-line
        PubSub.subscribe(`bot-${fromPhoneNumberId}-${event}`, function (_, data) {
+        // Capture async handler promises so non-Meta webhook responses can
+        // wait for outbound sends before returning collected bodies.
         // eslint-disable-next-line
-        cb(data)
+        const result = cb(data);
+        trackOutboundHandler(result);
       }),
     unsubscribe: (token) => PubSub.unsubscribe(token),
     markRead: (id: string) => sendRequest<MarkRead>({

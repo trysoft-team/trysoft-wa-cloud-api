@@ -1,6 +1,7 @@
 import 'dotenv/config';
 
 export { createBot } from './createBot';
+export { isMetaWebhookRequest } from './outboundContext';
 
 export type {
   Bot,
@@ -9,6 +10,7 @@ export type {
   CallWebhookPayload,
   RecipientType,
 } from './createBot.types';
+export type { OutboundSendCollector } from './outboundContext';
 export type {
   GroupsApi,
   JoinApprovalMode,
